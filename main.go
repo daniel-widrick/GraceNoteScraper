@@ -816,6 +816,45 @@ func handleImage(w http.ResponseWriter, r *http.Request) {
 
 var validJellyfinID = regexp.MustCompile(`^[0-9a-fA-F-]+$`)
 
+// jellyfinTuneDelay gives the transcoder time to produce initial segments
+// before the tune handler returns the stream URL. Tests shorten it.
+const defaultJellyfinTuneDelay = 4 * time.Second
+
+var jellyfinTuneDelay = defaultJellyfinTuneDelay
+
+// jellyfinAuthorization builds the Authorization header value Jellyfin
+// expects. Jellyfin 12 removed the api_key query parameter and the
+// X-Emby-Token / X-MediaBrowser-Token headers; this scheme also works on
+// 10.x servers.
+func jellyfinAuthorization(apiKey string) string {
+	return `MediaBrowser Token="` + neturl.QueryEscape(apiKey) + `"`
+}
+
+// jellyfinRequest sends an authenticated request to Jellyfin. path includes
+// any query string. The caller closes the response body.
+func jellyfinRequest(client *http.Client, method, jellyfinURL, path, apiKey string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, jellyfinURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", jellyfinAuthorization(apiKey))
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return client.Do(req)
+}
+
+// jellyfinStatusError describes a non-success Jellyfin response, including
+// the start of the body so auth and server failures are diagnosable.
+func jellyfinStatusError(resp *http.Response) error {
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	msg := strings.TrimSpace(string(snippet))
+	if msg == "" {
+		return fmt.Errorf("Jellyfin returned %d", resp.StatusCode)
+	}
+	return fmt.Errorf("Jellyfin returned %d: %s", resp.StatusCode, msg)
+}
+
 func handleLiveTVConfig(jellyfinURL, jellyfinAPIKey string) http.HandlerFunc {
 	enabled := jellyfinURL != "" && jellyfinAPIKey != ""
 	body := []byte(`{"enabled":false}`)
@@ -831,14 +870,14 @@ func handleLiveTVConfig(jellyfinURL, jellyfinAPIKey string) http.HandlerFunc {
 // handleLiveTVChannels proxies the Jellyfin channel list so the frontend
 // doesn't need credentials.
 func handleLiveTVChannels(jellyfinURL, jellyfinAPIKey string) http.HandlerFunc {
+	client := &http.Client{Timeout: 15 * time.Second}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if jellyfinURL == "" || jellyfinAPIKey == "" {
 			http.Error(w, "Live TV not configured", http.StatusServiceUnavailable)
 			return
 		}
-		url := fmt.Sprintf("%s/LiveTv/Channels?api_key=%s&SortBy=SortName&SortOrder=Ascending&AddCurrentProgram=true",
-			jellyfinURL, jellyfinAPIKey)
-		resp, err := http.Get(url)
+		resp, err := jellyfinRequest(client, http.MethodGet, jellyfinURL,
+			"/LiveTv/Channels?SortBy=SortName&SortOrder=Ascending&AddCurrentProgram=true", jellyfinAPIKey, nil)
 		if err != nil {
 			http.Error(w, "Failed to reach Jellyfin", http.StatusBadGateway)
 			return
@@ -872,11 +911,10 @@ func handleLiveTVTune(jellyfinURL, jellyfinAPIKey string) http.HandlerFunc {
 
 	client := &http.Client{Timeout: 15 * time.Second}
 
-	jfGet := func(path string) ([]byte, error) {
-		url := fmt.Sprintf("%s%s?api_key=%s", jellyfinURL, path, jellyfinAPIKey)
-		resp, err := client.Get(url)
+	jfCall := func(method, path string, reqBody io.Reader) ([]byte, error) {
+		resp, err := jellyfinRequest(client, method, jellyfinURL, path, jellyfinAPIKey, reqBody)
 		if err != nil {
-			return nil, fmt.Errorf("GET %s: %w", path, err)
+			return nil, fmt.Errorf("%s %s: %w", method, path, err)
 		}
 		defer resp.Body.Close()
 		body, err := io.ReadAll(resp.Body)
@@ -884,31 +922,15 @@ func handleLiveTVTune(jellyfinURL, jellyfinAPIKey string) http.HandlerFunc {
 			return nil, fmt.Errorf("reading %s: %w", path, err)
 		}
 		if resp.StatusCode >= 400 {
-			return nil, fmt.Errorf("GET %s returned %d: %s", path, resp.StatusCode, string(body))
+			return nil, fmt.Errorf("%s %s returned %d: %s", method, path, resp.StatusCode, string(body))
 		}
 		return body, nil
 	}
-
+	jfGet := func(path string) ([]byte, error) {
+		return jfCall(http.MethodGet, path, nil)
+	}
 	jfPost := func(path, jsonBody string) ([]byte, error) {
-		url := fmt.Sprintf("%s%s&api_key=%s", jellyfinURL, path, jellyfinAPIKey)
-		req, err := http.NewRequest("POST", url, strings.NewReader(jsonBody))
-		if err != nil {
-			return nil, fmt.Errorf("creating POST %s: %w", path, err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("POST %s: %w", path, err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", path, err)
-		}
-		if resp.StatusCode >= 400 {
-			return nil, fmt.Errorf("POST %s returned %d: %s", path, resp.StatusCode, string(body))
-		}
-		return body, nil
+		return jfCall(http.MethodPost, path, strings.NewReader(jsonBody))
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -967,12 +989,15 @@ func handleLiveTVTune(jellyfinURL, jellyfinAPIKey string) http.HandlerFunc {
 		// handing the URL to the browser.  The working jellyfinapi
 		// implementation has a natural ~4s gap here because the user
 		// clicks "play" after the handshake completes.
-		time.Sleep(4 * time.Second)
+		time.Sleep(jellyfinTuneDelay)
 
-		// Step 3: Build master.m3u8 URL with all required parameters
+		// Step 3: Build master.m3u8 URL with all required parameters.
+		// The browser fetches this URL directly and cannot send the
+		// Authorization header, so it uses Jellyfin's ApiKey query
+		// parameter (the legacy api_key form was removed in Jellyfin 12).
 		streamURL := fmt.Sprintf(
-			"%s/Videos/%s/master.m3u8?api_key=%s&MediaSourceId=%s&PlaySessionId=%s&LiveStreamId=%s&VideoCodec=h264&AudioCodec=aac&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&VideoBitrate=2000000&AudioBitrate=192000&MaxWidth=1920&MaxHeight=1080&AudioStreamIndex=-1&VideoStreamIndex=-1",
-			jellyfinURL, channelId, jellyfinAPIKey,
+			"%s/Videos/%s/master.m3u8?ApiKey=%s&MediaSourceId=%s&PlaySessionId=%s&LiveStreamId=%s&VideoCodec=h264&AudioCodec=aac&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&VideoBitrate=2000000&AudioBitrate=192000&MaxWidth=1920&MaxHeight=1080&AudioStreamIndex=-1&VideoStreamIndex=-1",
+			jellyfinURL, channelId, neturl.QueryEscape(jellyfinAPIKey),
 			opened.MediaSource.Id, info.PlaySessionId, opened.MediaSource.LiveStreamId,
 		)
 
@@ -993,14 +1018,8 @@ func handleLiveTVStop(jellyfinURL, jellyfinAPIKey string) http.HandlerFunc {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
-		url := fmt.Sprintf("%s/Sessions/Playing/Stopped?api_key=%s", jellyfinURL, jellyfinAPIKey)
-		req, err := http.NewRequest("POST", url, strings.NewReader(string(body)))
-		if err != nil {
-			http.Error(w, "failed to build request", http.StatusInternalServerError)
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
+		resp, err := jellyfinRequest(client, http.MethodPost, jellyfinURL,
+			"/Sessions/Playing/Stopped", jellyfinAPIKey, strings.NewReader(string(body)))
 		if err != nil {
 			http.Error(w, "Jellyfin unreachable", http.StatusBadGateway)
 			return
@@ -1016,16 +1035,15 @@ func handleLiveTVStop(jellyfinURL, jellyfinAPIKey string) http.HandlerFunc {
 // fetchJellyfinChannelNumbers queries Jellyfin for available live TV channels
 // and returns a set of their channel number strings.
 func fetchJellyfinChannelNumbers(jellyfinURL, jellyfinAPIKey string) (map[string]bool, error) {
-	url := fmt.Sprintf("%s/LiveTv/Channels?api_key=%s&SortBy=SortName", jellyfinURL, jellyfinAPIKey)
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := jellyfinRequest(client, http.MethodGet, jellyfinURL, "/LiveTv/Channels?SortBy=SortName", jellyfinAPIKey, nil)
 	if err != nil {
 		return nil, fmt.Errorf("fetching Jellyfin channels: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Jellyfin returned %d", resp.StatusCode)
+		return nil, jellyfinStatusError(resp)
 	}
 
 	var result struct {
