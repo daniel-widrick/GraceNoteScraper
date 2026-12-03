@@ -1,5 +1,8 @@
 services:
   gracenotescraper:
+    # Prebuilt image published from release tags. To build from a local
+    # checkout instead, run: docker compose up -d --build
+    image: ghcr.io/daniel-widrick/gracenotescraper:latest
     build: .
     ports:
       - "8080:8080"

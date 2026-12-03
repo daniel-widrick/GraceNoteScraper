@@ -29,26 +29,24 @@ Alternatively, use `--guide-only` mode with a cron job and point your DVR softwa
 
 ## Quick Start (Docker Compose)
 
-1. Clone the repo:
+A prebuilt image for linux/amd64 and linux/arm64 is published to `ghcr.io/daniel-widrick/gracenotescraper` for each release. `latest` follows the newest release, and each release is also tagged by version (for example `0.5.0`).
+
+1. Create a directory and download the Compose file and example environment file:
    ```sh
-   git clone https://github.com/daniel-widrick/GraceNoteScraper.git
-   cd GraceNoteScraper
+   mkdir gracenotescraper && cd gracenotescraper
+   curl -fsSLO https://raw.githubusercontent.com/daniel-widrick/GraceNoteScraper/main/docker-compose.yml
+   curl -fsSL -o .env https://raw.githubusercontent.com/daniel-widrick/GraceNoteScraper/main/.env.example
+   # Optionally add a TMDB token, Jellyfin settings, or legacy GN_* settings to .env
    ```
 
-2. Copy the environment file for optional integrations:
-   ```sh
-   cp .env.example .env
-   # Optionally add a TMDB token, Jellyfin settings, or legacy GN_* settings
-   ```
-
-3. Start the container:
+2. Start the container:
    ```sh
    docker compose up -d
    ```
 
-4. Open `http://<your-host>:8080/setup`, enter your ZIP or postal code, and choose a provider lineup.
+3. Open `http://<your-host>:8080/setup`, enter your ZIP or postal code, and choose a provider lineup.
 
-5. After the first guide finishes building, click the XMLTV guide URL shown on the setup page to copy it into your DVR software.
+4. After the first guide finishes building, click the XMLTV guide URL shown on the setup page to copy it into your DVR software.
 
 Setup, guide data, caches, and images are persisted in a Docker volume. The container restarts automatically and refreshes guide data every 24 hours.
 
@@ -57,10 +55,26 @@ To view logs:
 docker compose logs -f
 ```
 
-To rebuild after pulling updates:
+To update to the newest release:
 ```sh
+docker compose pull
+docker compose up -d
+```
+
+To pin a specific release, change the `image:` line in `docker-compose.yml` to a version tag, for example `ghcr.io/daniel-widrick/gracenotescraper:0.5.0`.
+
+### Building the image from source
+
+To build the image yourself instead of pulling it, clone the repo and build with the same Compose file:
+
+```sh
+git clone https://github.com/daniel-widrick/GraceNoteScraper.git
+cd GraceNoteScraper
+cp .env.example .env
 docker compose up -d --build
 ```
+
+Run `docker compose up -d --build` again after pulling updates to rebuild.
 
 ## Requirements
 
